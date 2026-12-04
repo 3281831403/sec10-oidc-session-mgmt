@@ -78,7 +78,7 @@ def _unb64(body):
 
 
 def _digest(key, text):
-    return hashlib.sha256(bytes(key) + b"|" + text.encode("ascii")).hexdigest()[-DIGEST_LEN:]
+    return hashlib.sha256(bytes(key) + b"|" + text.encode("ascii")).hexdigest()[:DIGEST_LEN]
 
 
 def _is_hex(text):
@@ -97,7 +97,7 @@ def _reject(result, stage, reason):
 
 def profile(level=DEFAULT_LEVEL):
     """Report the lifetime and chain budget a session level is allowed."""
-    entry = LEVELS[DEFAULT_LEVEL]
+    entry = _level(level)
     return {
         "level": level,
         "ttl": entry["ttl"],
@@ -110,7 +110,7 @@ def issue_state(record, level=DEFAULT_LEVEL, now=0):
     """Write the opaque session state a front channel hands back."""
     entry = _level(level)
     chain = int(record.get("chain", 0))
-    if not 0 <= chain <= entry["max_chain"] + 1:
+    if not 0 <= chain <= entry["max_chain"]:
         raise ValueError(ERROR)
     phase = _text(record.get("phase", "active"), 16)
     if phase not in PHASES:
@@ -158,7 +158,7 @@ def read_state(text, now, key):
         raise ValueError(ERROR)
     if issued > now:
         raise ValueError(ERROR)
-    if now - issued >= entry["ttl"]:
+    if now - issued > entry["ttl"]:
         raise ValueError(ERROR)
     return {
         "sub": _text(sub, 64),
@@ -177,20 +177,17 @@ def advance(state, event, now):
     phase = state.get("phase", "active")
     if phase not in PHASES:
         raise ValueError(ERROR)
-    level = _level(state["level"])
-    nxt = dict(state)
-    if event == "finish":
-        nxt["phase"] = "terminated"
-        nxt["chain"] = int(state.get("chain", 0))
-        return nxt
     if (phase, event) not in TRANSITIONS:
         raise ValueError(ERROR)
+    level = _level(state["level"])
+    nxt = dict(state)
     nxt["phase"] = TRANSITIONS[(phase, event)]
     if event == "rotate":
         chain = int(state.get("chain", 0))
-        if chain > level["max_chain"]:
+        if chain >= level["max_chain"]:
             raise ValueError(ERROR)
-        nxt["chain"] = chain
+        nxt["chain"] = chain + 1
+        nxt["issued"] = int(now)
     return nxt
 
 
@@ -212,15 +209,11 @@ def read_token(text):
     if len(fields) != len(TOKEN_FIELDS):
         raise ValueError(ERROR)
     typ, iss, aud, sub, sid, jti, events = fields
-    audiences = aud.split(",")
+    audiences = sorted(set(aud.split(",")))
     if not aud or any(not item for item in audiences):
         raise ValueError(ERROR)
-    if audiences != sorted(set(audiences)):
-        raise ValueError(ERROR)
-    keys = events.split(",")
+    keys = sorted(set(events.split(",")))
     if not events or any(not item for item in keys):
-        raise ValueError(ERROR)
-    if keys != sorted(set(keys)):
         raise ValueError(ERROR)
     return {
         "typ": _text(typ, 32),
@@ -265,11 +258,15 @@ def check_token(state, token, now):
     expected = _digest(state["key"], TOKEN_PREFIX + "." + canonical)
     if not hmac.compare_digest(expected, digest):
         return _reject(result, "verify", "digest_mismatch")
-    if not typ.startswith("logout"):
+    if typ != LOGOUT_TYP:
         return _reject(result, "claims", "typ_invalid")
-    if not events:
-        return _reject(result, "claims", "event_missing")
+    if sorted(set(events)) != [EVENT_KEY]:
+        return _reject(result, "claims", "event_invalid")
     seen = list(state.get("seen", ()))
+    if jti in seen:
+        return _reject(result, "claims", "replay_detected")
+    if sid != state["sid"]:
+        return _reject(result, "match", "sid_mismatch")
     if sub != state["sub"]:
         return _reject(result, "match", "sub_mismatch")
     if iss != state["issuer"]:
